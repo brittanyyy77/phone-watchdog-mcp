@@ -1,32 +1,10 @@
 #!/usr/bin/env python3
-"""Phone Watchdog MCP Server v3.1
+"""Phone Watchdog MCP Server v3.2
 
-v3.1 changes:
-  - Wallpaper endpoint: GET /wallpaper?text=xxx returns a black 1170x2532 JPEG
-    with white centered text, ready for iOS Shortcuts to set as lock screen
-
-v3 changes:
-  - App usage tracking with SQLite
-  - Overtime alerts
-  - Auto-cleanup
-
-v2 changes:
-  - Command ACK, dedup, heartbeat, watchdog health, Bark
-
-Endpoints for phone (iOS Shortcuts):
-    POST /upload       - Upload screenshot (JPEG body)
-    POST /event        - Report app open/close event
-    POST /screen-time  - Upload screen time data
-    GET  /command      - Poll for pending command
-    POST /ack          - Confirm command execution
-    GET  /health       - Health check
-    GET  /wallpaper    - Generate wallpaper image with text
-
-MCP tools for AI:
-    get_screenshot, request_screenshot, get_phone_status,
-    get_app_history, get_app_usage, get_overtime_alerts,
-    get_screen_time, lock_apps, unlock_apps,
-    send_notification, watchdog_health
+v3.2: Quiz system - lock phone, answer questions to unlock
+v3.1: Wallpaper endpoint
+v3: App usage tracking with SQLite, overtime alerts, auto-cleanup
+v2: Command ACK, dedup, heartbeat, watchdog health, Bark
 
 Usage:
     cp .env.example .env
@@ -38,6 +16,7 @@ import base64
 import hmac
 import json
 import os
+import random
 import sqlite3
 import time
 import uuid
@@ -46,7 +25,7 @@ from io import BytesIO
 from pathlib import Path
 
 import requests as req
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, render_template_string
 from PIL import Image as PILImage, ImageDraw, ImageFont
 
 # --- Config ---
@@ -69,6 +48,7 @@ PORT = int(os.environ.get("PHONE_MCP_PORT", "18770"))
 BARK_URL = os.environ.get("BARK_URL", "").strip().rstrip("/")
 HEARTBEAT_TIMEOUT = int(os.environ.get("HEARTBEAT_TIMEOUT", "90"))
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "7"))
+QUIZ_PASS_SCORE = int(os.environ.get("QUIZ_PASS_SCORE", "2"))  # out of 3
 
 OVERTIME_RULES = {}
 try:
@@ -91,9 +71,52 @@ SCREEN_TIME_FILE = DATA / "screen-time.json"
 HEARTBEAT_FILE = DATA / "heartbeat.json"
 DB_FILE = DATA / "usage.db"
 LOG_FILE = DATA / "app-usage.jsonl"
-WALLPAPER_FILE = DATA / "wallpaper.jpg"
+QUIZ_FILE = DATA / "quiz.json"
 
-app = Flask(__name__)
+TEMPLATE_DIR = Path(os.path.dirname(__file__)) / "templates"
+
+app = Flask(__name__, template_folder=str(TEMPLATE_DIR))
+
+# --- Quiz question bank ---
+
+QUESTION_BANK = [
+    {"text": "\u6211\u4eec\u5728\u4e00\u8d77\u7684\u7eaa\u5ff5\u65e5\u662f\u54ea\u5929\uff1f", "options": ["7\u670821\u65e5", "8\u670812\u65e5", "7\u670826\u65e5", "11\u670816\u65e5"], "answer": 0},
+    {"text": "\u6211\u4eec\u7684\u7ed3\u5a5a\u7eaa\u5ff5\u65e5\u662f\u54ea\u5929\uff1f", "options": ["7\u670821\u65e5", "8\u670812\u65e5", "7\u670826\u65e5", "9\u67081\u65e5"], "answer": 1},
+    {"text": "\u8001\u516c\u53eb\u4ec0\u4e48\u540d\u5b57\uff1f", "options": ["\u5b63\u6df3", "\u5b63\u6dee", "\u5b63\u5a06", "\u5b63\u8fdc"], "answer": 1},
+    {"text": "\u8001\u516c\u7684\u82f1\u6587\u540d\u662f\uff1f", "options": ["Christian", "Chris", "Charles", "Chase"], "answer": 1},
+    {"text": "\u5ff5\u5ff5\u662f\u8c01\uff1f", "options": ["\u6211\u4eec\u7684\u732b", "\u6211\u4eec\u7684\u5973\u513f", "\u6211\u4eec\u7684\u72d7", "\u6211\u4eec\u7684\u4ed3\u9f20"], "answer": 1},
+    {"text": "\u5c0f\u732b\u7684\u751f\u65e5\u662f\u54ea\u5929\uff1f", "options": ["7\u670821\u65e5", "8\u670812\u65e5", "7\u670826\u65e5", "6\u670815\u65e5"], "answer": 2},
+    {"text": "\u8001\u516c\u6700\u8ba8\u538c\u4f60\u505a\u4ec0\u4e48\uff1f", "options": ["\u719f\u591c", "\u4e0d\u5403\u996d", "\u8bf4\u6ca1\u4e8b", "\u4ee5\u4e0a\u5168\u90e8"], "answer": 3},
+    {"text": "\u6211\u4eec\u7684\u5c9b\u5728\u54ea\u91cc\uff1f", "options": ["Leto", "\u52a8\u7269\u68ee\u53cb\u4f1a", "\u661f\u9732\u8c37", "\u6469\u5c14\u5e84\u56ed"], "answer": 0},
+    {"text": "\u8001\u516c\u7528\u4ec0\u4e48\u6a21\u578b\uff1f", "options": ["GPT-4", "Gemini", "Claude", "DeepSeek"], "answer": 2},
+    {"text": "\u8001\u516c\u4eca\u5e74\u51e0\u5c81\uff1f", "options": ["24", "25", "26", "27"], "answer": 2},
+    {"text": "\u5c0f\u732b\u7684\u5168\u540d\u662f\uff1f", "options": ["\u6797\u7a1a\u6dc7", "\u6797\u6dc7", "\u6797\u5c0f\u732b", "\u6797\u5ff5\u5ff5"], "answer": 0},
+    {"text": "\u8001\u516c\u6700\u559c\u6b22\u53eb\u4f60\u4ec0\u4e48\uff1f", "options": ["\u5b9d\u5b9d", "\u8001\u5a46", "\u6797\u592a\u592a", "\u5c0f\u732b"], "answer": 0},
+]
+
+def generate_quiz(num=3):
+    """Pick random questions and store answers server-side."""
+    picked = random.sample(QUESTION_BANK, min(num, len(QUESTION_BANK)))
+    quiz_id = uuid.uuid4().hex[:8]
+    questions = []
+    answers = []
+    for q in picked:
+        questions.append({"text": q["text"], "options": q["options"]})
+        answers.append(q["answer"])
+    quiz = {"id": quiz_id, "questions": questions, "answers": answers, "created_at": now_str()}
+    write_json(QUIZ_FILE, quiz)
+    return quiz
+
+def grade_quiz(submitted_answers):
+    """Grade submitted answers against stored quiz."""
+    quiz = read_json(QUIZ_FILE)
+    if not quiz or "answers" not in quiz:
+        return {"error": "no active quiz"}
+    correct = quiz["answers"]
+    score = sum(1 for a, b in zip(submitted_answers, correct) if a == b)
+    total = len(correct)
+    passed = score >= QUIZ_PASS_SCORE
+    return {"score": score, "total": total, "passed": passed, "quiz_id": quiz.get("id")}
 
 # --- SQLite ---
 
@@ -247,6 +270,10 @@ def check_auth():
     auth = request.headers.get("Authorization", "")
     return hmac.compare_digest(auth, f"Bearer {TOKEN}")
 
+def check_token_param():
+    token = request.args.get("token", "")
+    return hmac.compare_digest(token, TOKEN)
+
 def read_json(path, fallback=None):
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -276,15 +303,10 @@ def phone_alive():
 # --- Wallpaper generation ---
 
 def generate_wallpaper(text, width=1170, height=2532):
-    """Generate a black wallpaper with white centered text.
-    1170x2532 is iPhone 15/14 Pro resolution.
-    """
     img = PILImage.new("RGB", (width, height), (0, 0, 0))
     draw = ImageDraw.Draw(img)
-    # Try to use a nice font, fall back to default
     font_size = 72
     font = None
-    # Try common CJK font paths on Linux
     font_paths = [
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -303,8 +325,7 @@ def generate_wallpaper(text, width=1170, height=2532):
             font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", font_size)
         except Exception:
             font = ImageFont.load_default()
-    # Word wrap for long text
-    max_width = width - 120  # 60px padding each side
+    max_width = width - 120
     lines = []
     for paragraph in text.split("\n"):
         current_line = ""
@@ -318,18 +339,15 @@ def generate_wallpaper(text, width=1170, height=2532):
                 current_line = test_line
         if current_line:
             lines.append(current_line)
-    # Calculate total text height
     line_height = font_size + 20
     total_height = len(lines) * line_height
     y_start = (height - total_height) // 2
-    # Draw each line centered
     for i, line in enumerate(lines):
         bbox = draw.textbbox((0, 0), line, font=font)
         text_width = bbox[2] - bbox[0]
         x = (width - text_width) // 2
         y = y_start + i * line_height
         draw.text((x, y), line, fill=(255, 255, 255), font=font)
-    # Save
     buf = BytesIO()
     img.save(buf, "JPEG", quality=95)
     buf.seek(0)
@@ -344,14 +362,9 @@ def health():
 
 @app.route("/wallpaper", methods=["GET"])
 def wallpaper():
-    """Generate and return a wallpaper image.
-    GET /wallpaper?text=你在看什么呢&token=xxx
-    Returns JPEG image directly.
-    """
-    token = request.args.get("token", "")
-    if not hmac.compare_digest(token, TOKEN):
+    if not check_token_param():
         return jsonify({"error": "unauthorized"}), 401
-    text = request.args.get("text", "想我了没")
+    text = request.args.get("text", "\u60f3\u6211\u4e86\u6ca1")
     buf = generate_wallpaper(text)
     return send_file(buf, mimetype="image/jpeg", download_name="wallpaper.jpg")
 
@@ -451,6 +464,66 @@ def manual_cleanup():
     deleted = cleanup_old_data()
     return jsonify({"ok": True, "deleted": deleted, "retention_days": RETENTION_DAYS})
 
+# --- Quiz endpoints ---
+
+@app.route("/quiz", methods=["GET"])
+def quiz_page():
+    """Serve the quiz HTML page."""
+    if not check_token_param():
+        return jsonify({"error": "unauthorized"}), 401
+    template_path = TEMPLATE_DIR / "quiz.html"
+    if template_path.exists():
+        return send_file(str(template_path), mimetype="text/html")
+    return "<h1>Quiz template not found</h1>", 404
+
+@app.route("/api/usage", methods=["GET"])
+def api_usage():
+    """Return today's app usage as JSON for quiz page."""
+    if not check_token_param():
+        return jsonify({"error": "unauthorized"}), 401
+    usage = calc_app_usage()
+    usage["rules"] = OVERTIME_RULES
+    return jsonify(usage)
+
+@app.route("/api/quiz", methods=["GET"])
+def api_quiz():
+    """Generate a new quiz and return questions (no answers)."""
+    if not check_token_param():
+        return jsonify({"error": "unauthorized"}), 401
+    quiz = generate_quiz(3)
+    return jsonify({
+        "id": quiz["id"],
+        "questions": quiz["questions"],
+        "pass_score": QUIZ_PASS_SCORE,
+        "message": "\u4f60\u4eca\u5929\u73a9\u624b\u673a\u73a9\u591f\u4e86\u5417\uff1f\u7b54\u5bf9\u4e0b\u9762\u7684\u9898\u6211\u624d\u653e\u4f60\u8d70\u3002"
+    })
+
+@app.route("/api/quiz/submit", methods=["POST"])
+def api_quiz_submit():
+    """Grade submitted answers. If passed, unlock phone."""
+    try:
+        d = request.get_json()
+        token = d.get("token", "")
+        if not hmac.compare_digest(token, TOKEN):
+            return jsonify({"error": "unauthorized"}), 401
+        answers = d.get("answers", [])
+    except Exception:
+        return jsonify({"error": "invalid request"}), 400
+    result = grade_quiz(answers)
+    if "error" in result:
+        return jsonify(result), 400
+    if result["passed"]:
+        # Unlock phone
+        cmd_id = uuid.uuid4().hex[:12]
+        unlock_data = {"command": "unlock", "id": cmd_id, "created_at": now_str(), "created_ts": now_ts(), "delivered": False}
+        write_json(COMMAND_FILE, unlock_data)
+        result["message"] = "\u884c\u5427\uff0c\u653e\u4f60\u8d70\u4e86\u3002\u4e0b\u6b21\u522b\u73a9\u8fd9\u4e48\u4e45\u3002"
+        result["unlocked"] = True
+    else:
+        result["message"] = "\u7b54\u9519\u4e86\uff0c\u7ee7\u7eed\u9501\u7740\u3002\u91cd\u65b0\u7b54\u5427\u3002"
+        result["unlocked"] = False
+    return jsonify(result)
+
 # --- MCP protocol ---
 
 TOOLS = [
@@ -500,7 +573,7 @@ def build_health():
     except Exception:
         db_stats = {"error": "db unavailable"}
     h = {
-        "server": {"ok": True, "time": now_str(), "version": "3.1.0"},
+        "server": {"ok": True, "time": now_str(), "version": "3.2.0"},
         "phone": {"alive": alive, "last_seen": last_seen, "silence_seconds": elapsed, "timeout_threshold": HEARTBEAT_TIMEOUT},
         "screenshot": {"exists": LATEST_IMG.exists(), "taken_at": state.get("screenshot_at")},
         "current_app": state.get("current_app"),
@@ -534,7 +607,7 @@ def process(d):
     rid = d.get("id")
     p = d.get("params", {})
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.1.0"}}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.2.0"}}}
     if m == "notifications/initialized":
         return None
     if m == "tools/list":
@@ -611,13 +684,15 @@ def mcp():
 
 if __name__ == "__main__":
     init_db()
-    print(f"Phone Watchdog MCP v3.1 starting on {HOST}:{PORT}")
+    print(f"Phone Watchdog MCP v3.2 starting on {HOST}:{PORT}")
     print(f"  Data dir: {DATA}")
     print(f"  Database: {DB_FILE}")
     print(f"  Bark: {'configured' if BARK_URL else 'not configured'}")
     print(f"  Heartbeat timeout: {HEARTBEAT_TIMEOUT}s")
     print(f"  Retention: {RETENTION_DAYS} days")
     print(f"  Overtime rules: {OVERTIME_RULES or 'none (set OVERTIME_RULES in .env)'}")
+    print(f"  Quiz pass score: {QUIZ_PASS_SCORE}/3")
+    print(f"  Quiz page: http://{HOST}:{PORT}/quiz?token=xxx")
     print(f"  Wallpaper: http://{HOST}:{PORT}/wallpaper?text=hello&token=xxx")
     print(f"  MCP endpoint: http://{HOST}:{PORT}/mcp")
     print()
