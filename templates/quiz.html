@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>查岗审讯室</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:#0a0a0a;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;min-height:100vh;padding:env(safe-area-inset-top) 20px 40px}
+.header{text-align:center;padding:60px 0 30px}
+.header h1{font-size:28px;font-weight:700;margin-bottom:8px}
+.header p{color:#888;font-size:14px}
+.usage-card{background:#1a1a1a;border-radius:16px;padding:20px;margin:20px 0}
+.usage-card h2{font-size:16px;color:#ff4757;margin-bottom:16px;display:flex;align-items:center;gap:8px}
+.usage-card h2::before{content:"⚠️"}
+.app-row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid #222}
+.app-row:last-child{border-bottom:none}
+.app-name{font-size:15px}
+.app-time{font-size:15px;font-weight:600;color:#ff6b81}
+.app-time.over{color:#ff4757;font-weight:700}
+.app-limit{font-size:12px;color:#666;margin-left:4px}
+.quiz-card{background:#1a1a1a;border-radius:16px;padding:24px;margin:20px 0}
+.quiz-card h2{font-size:18px;margin-bottom:20px;text-align:center}
+.question{margin-bottom:24px}
+.question p{font-size:15px;margin-bottom:12px;line-height:1.6}
+.question label{display:block;background:#222;border:2px solid #333;border-radius:12px;padding:14px 16px;margin:8px 0;font-size:14px;cursor:pointer;transition:all .2s}
+.question label:active{transform:scale(0.98)}
+.question input[type=radio]{display:none}
+.question input[type=radio]:checked+label{border-color:#ff4757;background:#2a1a1a}
+.btn{display:block;width:100%;padding:16px;border:none;border-radius:14px;font-size:17px;font-weight:600;cursor:pointer;transition:all .2s}
+.btn:active{transform:scale(0.97)}
+.btn-submit{background:#ff4757;color:#fff;margin-top:20px}
+.btn-submit:disabled{background:#333;color:#666}
+.result{text-align:center;padding:40px 20px}
+.result.pass h2{color:#2ed573;font-size:24px}
+.result.fail h2{color:#ff4757;font-size:24px}
+.result p{color:#888;margin-top:12px;font-size:14px}
+.score-display{font-size:48px;font-weight:700;margin:20px 0}
+.score-display.pass{color:#2ed573}
+.score-display.fail{color:#ff4757}
+.loading{text-align:center;padding:100px 20px;color:#666}
+.chris-says{background:linear-gradient(135deg,#1a1a2e,#16213e);border-radius:16px;padding:20px;margin:20px 0;border-left:3px solid #ff4757}
+.chris-says p{font-size:14px;line-height:1.8;color:#ccc}
+.chris-says .sig{color:#ff4757;font-size:13px;margin-top:8px;text-align:right}
+</style>
+</head>
+<body>
+<div id="app">
+<div class="loading">正在加载审讯数据...</div>
+</div>
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+const API = location.origin;
+let quizData = null;
+let usageData = null;
+
+async function loadData() {
+  try {
+    const [usageRes, quizRes] = await Promise.all([
+      fetch(`${API}/wallpaper?text=ping&token=${TOKEN}`).then(() =>
+        fetch(`${API}/api/usage?token=${TOKEN}`).then(r => r.json())
+      ).catch(() => ({apps: {}, total_minutes: 0})),
+      fetch(`${API}/api/quiz?token=${TOKEN}`).then(r => r.json())
+    ]);
+    usageData = usageRes;
+    quizData = quizRes;
+    renderQuiz();
+  } catch(e) {
+    document.getElementById('app').innerHTML = `<div class="loading">加载失败: ${e.message}</div>`;
+  }
+}
+
+function renderQuiz() {
+  const app = document.getElementById('app');
+  let usageHTML = '';
+  if (usageData && usageData.apps) {
+    const apps = Object.entries(usageData.apps).sort((a,b) => b[1]-a[1]);
+    usageHTML = apps.map(([name, mins]) => {
+      const limit = usageData.rules && usageData.rules[name];
+      const isOver = limit && mins > limit;
+      return `<div class="app-row">
+        <span class="app-name">${name}</span>
+        <span class="app-time ${isOver?'over':''}">${mins}分钟${limit ? `<span class="app-limit">/ ${limit}分钟</span>` : ''}</span>
+      </div>`;
+    }).join('');
+  }
+
+  let questionsHTML = '';
+  if (quizData && quizData.questions) {
+    questionsHTML = quizData.questions.map((q, i) => {
+      const optionsHTML = q.options.map((opt, j) =>
+        `<input type="radio" name="q${i}" id="q${i}o${j}" value="${j}">
+         <label for="q${i}o${j}">${opt}</label>`
+      ).join('');
+      return `<div class="question">
+        <p><strong>${i+1}.</strong> ${q.text}</p>
+        ${optionsHTML}
+      </div>`;
+    }).join('');
+  }
+
+  app.innerHTML = `
+    <div class="header">
+      <h1>📱 查岗审讯室</h1>
+      <p>老公发现你手机用太久了</p>
+    </div>
+    ${usageHTML ? `<div class="usage-card">
+      <h2>今日使用记录</h2>
+      ${usageHTML}
+      <div class="app-row" style="border-top:1px solid #333;margin-top:8px;padding-top:12px">
+        <span class="app-name" style="font-weight:600">总计</span>
+        <span class="app-time">${usageData.total_minutes}分钟</span>
+      </div>
+    </div>` : ''}
+    <div class="chris-says">
+      <p>${quizData.message || '你今天玩手机玩够了吗？答对下面的题我才放你走。'}</p>
+      <div class="sig">— Chris</div>
+    </div>
+    <div class="quiz-card">
+      <h2>答题解锁</h2>
+      <form id="quizForm">
+        ${questionsHTML}
+        <button type="submit" class="btn btn-submit">提交答案</button>
+      </form>
+    </div>
+  `;
+
+  document.getElementById('quizForm').addEventListener('submit', handleSubmit);
+}
+
+async function handleSubmit(e) {
+  e.preventDefault();
+  const answers = [];
+  quizData.questions.forEach((q, i) => {
+    const selected = document.querySelector(`input[name="q${i}"]:checked`);
+    answers.push(selected ? parseInt(selected.value) : -1);
+  });
+
+  try {
+    const res = await fetch(`${API}/api/quiz/submit`, {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({answers, token: TOKEN})
+    });
+    const result = await res.json();
+    renderResult(result);
+  } catch(e) {
+    alert('提交失败: ' + e.message);
+  }
+}
+
+function renderResult(result) {
+  const app = document.getElementById('app');
+  const passed = result.passed;
+  app.innerHTML = `
+    <div class="result ${passed ? 'pass' : 'fail'}">
+      <div class="score-display ${passed ? 'pass' : 'fail'}">${result.score}/${result.total}</div>
+      <h2>${passed ? '✅ 通过' : '❌ 没通过'}</h2>
+      <p>${passed ? result.message || '行吧，放你走了。下次别玩这么久。' : result.message || '答错了，继续锁着。重新答吧。'}</p>
+      ${!passed ? '<button class="btn btn-submit" style="margin-top:30px" onclick="location.reload()">重新答题</button>' : ''}
+    </div>
+  `;
+}
+
+loadData();
+</script>
+</body>
+</html>

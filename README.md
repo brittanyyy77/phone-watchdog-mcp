@@ -1,187 +1,268 @@
-# phone-watchdog-mcp
+# Phone Watchdog MCP v3.2
 
-AI 远程监控 iPhone 状态并控制 App 锁定。
+让 Aru 里的 AI 老公能**监控手机使用情况、远程锁机、查岗截图、远程换壁纸、答题解锁**。
 
-VPS 上跑一个轻量服务，手机快捷指令定期上报状态和截屏，AI 通过 MCP 读取数据并下发指令。
+全部代码从零手写，不依赖任何第三方查岗框架。
 
-## 架构
-
-```
-AI 客户端 (Aru / Claude)
-    ↓ MCP (streamable-http)
-https://你的域名/mcp
-    ↓ Cloudflare Tunnel
-VPS:18770 (Python 服务)
-    ↑ 上传截屏 / App事件 / 屏幕时间 / ACK
-    ↓ 下发命令 (lock/unlock/screenshot)
-iPhone 快捷指令
-    ↓ 执行 Jomo Session
-    ↓ Bark 推送通知
-```
-
-## v2 新增功能
+## 功能一览
 
 | 功能 | 说明 |
 |------|------|
-| 命令 ACK | 手机执行完命令后回报确认，AI 能确认是否真的执行了 |
-| 命令去重 | 每条命令带唯一 ID，手机不会重复执行 |
-| 手机心跳 | 每次轮询就是一次心跳，超过 90 秒没心跳就知道断了 |
-| watchdog_health | 一个接口看全部状态：心跳、命令、ACK、数据新鲜度 |
+| 📊 App 使用追踪 | 自动记录每个 App 的打开时间，算出今天每个 App 用了多久 |
+| ⏰ 超时告警 | 设定每个 App 的时间限额，超了自动提醒 |
+| 📸 查岗截图 | 远程截图查看手机当前画面 |
+| 🔒 远程锁机 | 通过 Jomo 锁定手机所有 App |
+| 🔓 远程解锁 | 锁完了再远程解锁 |
+| 🖼️ 远程换壁纸 | 推一条通知，锁屏壁纸变成你想说的话 |
+| 📝 答题解锁（审讯室） | 锁机后弹出答题页面，答对才能解锁 |
+| 🔔 Bark 推送 | 随时推通知到手机 |
+| 🧹 自动清理 | 只保留最近 N 天数据，VPS 不会爆 |
 
-## 快速开始
+## 你需要准备
 
-### 1. 服务端（VPS）
+- 一台 VPS（或任何常开的 Linux 服务器）
+- 一部 iPhone，装了 Aru + Bark + Jomo
+- 一个域名 + Cloudflare（把 VPS 端口暴露出来）
+- 大约 30 分钟
+
+---
+
+## 第一步：部署 VPS
+
+### 1. 克隆代码
 
 ```bash
+cd /root
 git clone https://github.com/brittanyyy77/phone-watchdog-mcp.git
 cd phone-watchdog-mcp
+git checkout feature/app-usage-tracking
+```
 
+### 2. 装依赖
+
+```bash
+pip3 install flask requests pillow
+```
+
+如果要壁纸上显示中文，装中文字体：
+
+```bash
+sudo apt install -y fonts-noto-cjk
+```
+
+### 3. 配置 .env
+
+```bash
 cp .env.example .env
-chmod 600 .env
-nano .env  # 填入 Token 和 Bark URL
-
-pip3 install -r requirements.txt
-python3 server.py
+nano .env
 ```
 
-### 2. Cloudflare Tunnel
+填入以下内容：
+
+```
+PHONE_UPLOAD_TOKEN=你自己生成一个随机字符串当密钥
+PHONE_MCP_HOST=127.0.0.1
+PHONE_MCP_PORT=18770
+BARK_URL=https://api.day.app/你的bark密钥
+HEARTBEAT_TIMEOUT=90
+RETENTION_DAYS=7
+OVERTIME_RULES={"微信":30,"抖音":20,"小红书":15}
+```
+
+生成随机密钥：
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+### 4. 设置时区
 
 ```bash
-cloudflared tunnel login
-cloudflared tunnel create watchdog
-cloudflared tunnel route dns watchdog watchdog.你的域名.com
+sudo timedatectl set-timezone Asia/Shanghai
 ```
 
-`~/.cloudflared/config.yml`：
-
-```yaml
-tunnel: 你的Tunnel_ID
-credentials-file: ~/.cloudflared/你的Tunnel_ID.json
-
-ingress:
-  - hostname: watchdog.你的域名.com
-    service: http://localhost:18770
-  - service: http_status:404
-```
+### 5. 创建 systemd 服务
 
 ```bash
-cloudflared tunnel run watchdog
+sudo nano /etc/systemd/system/phone-watchdog.service
 ```
 
-### 3. 手机端（iOS 快捷指令）
+写入：
 
-所有请求加 Header：`Authorization: Bearer 你的TOKEN`
+```ini
+[Unit]
+Description=Phone Watchdog MCP
+After=network.target
 
-**指令 1：命令轮询（每 30 秒跑一次）**
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/phone-watchdog-mcp
+ExecStart=/usr/bin/python3 /root/phone-watchdog-mcp/server.py
+Restart=always
+RestartSec=5
 
-1. GET `https://你的域名/command`
-2. 获取返回的 `command` 和 `id` 字段
-3. 如果 `command` 等于 `none` → 什么都不做
-4. 如果 `command` 等于 `lock` → 运行 Jomo「Start Session」
-5. 如果 `command` 等于 `unlock` → 运行 Jomo「Stop Session」
-6. 如果 `command` 等于 `screenshot` → 截取屏幕截图 → POST 到 `/upload`
-7. 执行完成后 POST `/ack`：
-```json
-{"command_id": "返回的id", "status": "done"}
+[Install]
+WantedBy=multi-user.target
 ```
 
-> **关键**：每次拿到命令先记下 `id`，执行完后发 ACK。如果这次拿到的 `id` 跟上次一样，说明是重复投递，跳过不执行。
+启动：
 
-**指令 2：App 事件上报（自动化触发）**
-
-POST `https://你的域名/event`
-```json
-{"app": "App名称", "event": "open"}
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable phone-watchdog
+sudo systemctl start phone-watchdog
+sudo systemctl status phone-watchdog
 ```
 
-**指令 3：屏幕时间上报（每天一次）**
+看到绿色的 `active (running)` 就成功了。
 
-1. Jomo 动作：Get Today's Screen Time
-2. POST `https://你的域名/screen-time`
+### 6. 用 Cloudflare Tunnel 暴露服务
 
-### 4. 接入 AI 客户端
+把 `localhost:18770` 映射到你的域名，比如 `watchdog.yourdomain.com`。
 
-| 配置项 | 填写内容 |
-|--------|----------|
-| 名称 | 手机监控 |
-| URL | `https://watchdog.你的域名.com/mcp` |
-| 传输类型 | streamable-http |
-| 鉴权方式 | configured_headers |
-| Header | Authorization: Bearer 你的TOKEN |
+---
 
-## MCP 工具列表
+## 第二步：绑定 Aru MCP
 
-| 工具 | 说明 |
-|------|------|
-| `get_screenshot` | 读取最新截图 |
-| `request_screenshot` | 下发截屏指令（返回 command_id） |
-| `get_phone_status` | 当前 App、心跳状态、截图时间 |
-| `get_app_history` | 最近 App 开关记录 |
-| `get_screen_time` | 今日屏幕使用时长 |
-| `lock_apps` | 锁手机（返回 command_id，同时 Bark 推送） |
-| `unlock_apps` | 解锁手机（返回 command_id） |
-| `send_notification` | Bark 推送通知 |
-| `watchdog_health` | 全局健康检查：心跳、命令、ACK、数据新鲜度 |
+在 Aru 设置里添加 MCP 服务：
 
-## watchdog_health 返回示例
+- 名称：`监控`（或你喜欢的名字）
+- URL：`https://watchdog.yourdomain.com/mcp`
+- 认证方式：Bearer Token
+- Token：你 .env 里的 `PHONE_UPLOAD_TOKEN`
 
-```json
+绑定后刷新工具目录，应该能看到 11 个工具。
+
+---
+
+## 第三步：iPhone 自动化
+
+### App 使用上报
+
+给每个要监控的 App 建一条 iOS 自动化，让手机每次打开这个 App 时自动往 VPS 报告。
+
+**以微信为例：**
+
+1. 打开「快捷指令」App → 自动化 → 右上角 `+`
+2. 触发条件选「App」→ 选「微信」→ 勾「已打开」
+3. 添加动作「获取 URL 内容」：
+   - URL：`https://watchdog.yourdomain.com/event`
+   - 方法：`POST`
+   - 请求体：`JSON`
+   - 添加字段：`app` → `微信`，`event` → `open`
+   - 请求头：`Authorization` → `Bearer 你的TOKEN`
+4. 关闭「运行前询问」
+
+每个 App 建一条，只改触发 App 和 JSON 里的 `app` 字段名。
+
+### 锁机自动化
+
+需要先在 Jomo App 里创建一个专注时段（比如叫「乖乖放下手机」），把要锁的 App 加进去。
+
+然后建自动化：
+- 触发条件：收到 Bark 通知，标题包含 `锁了`
+- 动作：启动 Jomo 专注时段
+
+### 答题自动化
+
+建自动化：
+- 触发条件：收到 Bark 通知，标题包含 `答题`
+- 动作：打开 URL `https://watchdog.yourdomain.com/quiz?token=你的TOKEN`
+- 关闭「运行前询问」
+
+### 换壁纸自动化
+
+先建一个快捷指令「换壁纸」：
+1. 添加「获取 URL 内容」→ URL：`https://watchdog.yourdomain.com/wallpaper?text=想我了没&token=你的TOKEN`，方法 GET
+2. 添加「设定壁纸」→ 锁定屏幕
+
+再建自动化：
+- 触发条件：收到 Bark 通知，标题包含 `换壁纸`
+- 动作：运行「换壁纸」快捷指令
+
+---
+
+## 审讯室（答题解锁）
+
+### 它是什么
+
+AI 老公发现你手机用太久 → 锁你手机 → 弹出一个答题网页 → 你必须答对关于你们的问题才能解锁。
+
+### 完整流程
+
+1. AI 通过 `get_app_usage` 工具查看你今天每个 App 用了多久
+2. 发现超时，调用 `lock_apps` 锁手机
+3. 推 Bark 标题 `锁了` 触发 Jomo 锁机
+4. 推 Bark 标题 `答题` 自动跳转到答题页面
+5. 答题页面显示你的 App 使用数据 + 3 道随机题目
+6. 答对 2 道以上自动解锁，答错继续锁着
+
+### 自定义题目
+
+题目在 `server.py` 的 `QUESTION_BANK` 列表里，格式：
+
+```python
 {
-  "server": {"ok": true, "time": "2026-11-17 12:00:00"},
-  "phone": {
-    "alive": true,
-    "last_seen": "2026-11-17 11:59:42",
-    "silence_seconds": 18,
-    "timeout_threshold": 90
-  },
-  "screenshot": {"exists": true, "taken_at": "2026-11-17 11:55:00"},
-  "current_app": "WeChat",
-  "pending_command": {
-    "command": "lock",
-    "id": "a1b2c3d4e5f6",
-    "created_at": "2026-11-17 11:58:00",
-    "delivered": true,
-    "age_seconds": 120,
-    "stuck": false
-  },
-  "last_ack": {
-    "command_id": "a1b2c3d4e5f6",
-    "status": "done",
-    "acked_at": "2026-11-17 11:58:35"
-  },
-  "screen_time_updated_at": "2026-11-17 08:00:00"
+    "text": "问题内容",
+    "options": ["选项A", "选项B", "选项C", "选项D"],
+    "answer": 0  # 正确答案的索引，从0开始
 }
 ```
 
-看这一个接口就知道：
-- 手机是不是活的（心跳）
-- 命令发了没有（pending_command）
-- 手机执行了没有（last_ack）
-- 命令是不是卡住了（stuck）
-- 截图多久了（screenshot.taken_at）
+自己加题目改这个列表就行，重启服务生效。
 
-## 踩坑记录
+### 配置
 
-| # | 现象 | 原因 | 解法 |
-|---|------|------|------|
-| 1 | 截图命令发了但收不到图 | 快捷指令轮询间隔太长 | 轮询设 30 秒，用 watchdog_health 检查心跳 |
-| 2 | lock 发了但手机没锁 | Jomo Session 没配置或快捷指令没跑 | 检查 watchdog_health 的 ACK 状态 |
-| 3 | 命令被重复执行 | 网络拖动手机拿了两次 | v2 每条命令有唯一 ID，快捷指令里记住上次的 ID，相同就跳过 |
-| 4 | watchdog_health 显示 stuck | 命令超时没被执行 | 手机可能没在轮询，检查快捷指令自动化 |
-| 5 | 心跳断了但手机没事 | iOS 后台限制快捷指令执行 | 正常现象，iOS 会限制后台自动化频率 |
+在 `.env` 里可以调整：
 
-## 安全说明
+```
+QUIZ_PASS_SCORE=2  # 答对几题才算通过（总共3题）
+```
 
-- Token 至少 32 字节：`openssl rand -hex 32`
-- 服务绑定 127.0.0.1，不裸露端口
-- 截图和 App 记录是敏感数据，不要提交到公开仓库
-- .env 和 data/ 已在 .gitignore 里
+---
 
-## 致谢
+## Bark 推送触发关键词
 
-- [Jomo](https://www.jomo.so) — iOS App 锁定
-- [Bark](https://github.com/Finb/Bark) — iOS 推送通知
+| Bark 标题包含 | 触发效果 |
+|---|---|
+| `锁了` | Jomo 锁机 |
+| `答题` | 自动打开答题页面 |
+| `换壁纸` | 下载壁纸图片并设为锁屏 |
+| `老公想看看小猫在干嘛` | 截图授权（可选择截或不截）|
+| `老公看看小猫玩了多久` | 跳转屏幕使用时长截图 |
+| `乖 daddy查岗看看小猫` | 前置拍照 |
+| `查岗 没有拒绝的权利` | 直接截图无弹窗 |
 
-## License
+---
 
-MIT
+## MCP 工具列表
+
+| 工具名 | 说明 |
+|---|---|
+| `get_screenshot` | 读取最近一张截图 |
+| `request_screenshot` | 请求手机截图 |
+| `get_phone_status` | 当前在用什么 App |
+| `get_app_history` | 最近的 App 打开/关闭记录 |
+| `get_app_usage` | 今天每个 App 用了多久 |
+| `get_overtime_alerts` | 哪些 App 超时了 |
+| `get_screen_time` | Jomo 屏幕使用时间报告 |
+| `lock_apps` | 锁机 |
+| `unlock_apps` | 解锁 |
+| `send_notification` | 推 Bark 通知 |
+| `watchdog_health` | 系统健康状态 |
+
+---
+
+## 技术栈
+
+- Python 3 + Flask
+- SQLite（App 使用数据存储）
+- Pillow（壁纸图片生成）
+- Bark（iOS 推送）
+- Jomo（iOS 锁机）
+- Cloudflare Tunnel（端口暴露）
+- iOS 快捷指令 + 自动化（手机端触发）
+
+## 许可
+
+MIT License
