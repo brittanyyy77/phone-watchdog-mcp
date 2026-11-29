@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Phone Watchdog MCP Server v2
+"""Phone Watchdog MCP Server v3
+
+v3 changes:
+  - App usage tracking: calculates per-app daily screen time from event logs
+  - Overtime alerts: configurable per-app time limits, returns which apps exceeded
+  - Auto-cleanup: logs older than RETENTION_DAYS are pruned on every write
+  - SQLite storage: replaces jsonl for reliable querying and cleanup
 
 v2 changes:
   - Command ACK: phone confirms execution, AI can verify
@@ -13,7 +19,7 @@ Endpoints for phone (iOS Shortcuts):
     POST /event        - Report app open/close event
     POST /screen-time  - Upload screen time data
     GET  /command      - Poll for pending command (returns command + ID)
-    POST /ack          - Confirm command execution {"command_id": "...", "status": "done|failed"}
+    POST /ack          - Confirm command execution
     GET  /health       - Health check
 
 MCP tools for AI:
@@ -21,11 +27,13 @@ MCP tools for AI:
     request_screenshot   - Queue a screenshot command
     get_phone_status     - Current app, last event, screenshot time
     get_app_history      - Recent app open/close log
-    get_screen_time      - Today's screen time report
+    get_app_usage        - Per-app screen time summary for today or a given date
+    get_overtime_alerts  - Which apps exceeded their configured time limits
+    get_screen_time      - Today's screen time report from Jomo
     lock_apps            - Send lock command (Jomo Start Session)
     unlock_apps          - Send unlock command (Jomo Stop Session)
     send_notification    - Push a message via Bark
-    watchdog_health      - Full system health: heartbeat, command status, data freshness
+    watchdog_health      - Full system health
 
 Usage:
     cp .env.example .env
@@ -37,9 +45,10 @@ import base64
 import hmac
 import json
 import os
+import sqlite3
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from io import BytesIO
 from pathlib import Path
 
@@ -65,7 +74,15 @@ TOKEN = os.environ.get("PHONE_UPLOAD_TOKEN", "").strip()
 HOST = os.environ.get("PHONE_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PHONE_MCP_PORT", "18770"))
 BARK_URL = os.environ.get("BARK_URL", "").strip().rstrip("/")
-HEARTBEAT_TIMEOUT = int(os.environ.get("HEARTBEAT_TIMEOUT", "90"))  # seconds
+HEARTBEAT_TIMEOUT = int(os.environ.get("HEARTBEAT_TIMEOUT", "90"))
+RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "7"))
+
+OVERTIME_RULES = {}
+try:
+    raw = os.environ.get("OVERTIME_RULES", "{}")
+    OVERTIME_RULES = json.loads(raw)
+except Exception:
+    pass
 
 if not TOKEN:
     print("Error: PHONE_UPLOAD_TOKEN must be set in .env")
@@ -75,13 +92,154 @@ DATA = Path(os.path.dirname(__file__)) / "data"
 DATA.mkdir(exist_ok=True)
 LATEST_IMG = DATA / "latest.jpg"
 STATE_FILE = DATA / "state.json"
-LOG_FILE = DATA / "app-usage.jsonl"
 COMMAND_FILE = DATA / "command.json"
 ACK_FILE = DATA / "ack.json"
 SCREEN_TIME_FILE = DATA / "screen-time.json"
 HEARTBEAT_FILE = DATA / "heartbeat.json"
+DB_FILE = DATA / "usage.db"
+LOG_FILE = DATA / "app-usage.jsonl"
 
 app = Flask(__name__)
+
+# --- SQLite ---
+
+def get_db():
+    db = sqlite3.connect(str(DB_FILE))
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    return db
+
+def init_db():
+    db = get_db()
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS app_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            app TEXT NOT NULL,
+            event TEXT NOT NULL,
+            ts TEXT NOT NULL,
+            ts_epoch REAL NOT NULL,
+            date TEXT NOT NULL
+        )
+    """)
+    db.execute("CREATE INDEX IF NOT EXISTS idx_events_date ON app_events(date)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_events_app_date ON app_events(app, date)")
+    db.commit()
+    if LOG_FILE.exists():
+        try:
+            lines = LOG_FILE.read_text(encoding="utf-8").splitlines()
+            migrated = 0
+            for line in lines:
+                try:
+                    ev = json.loads(line)
+                    ts_str = ev.get("time", "")
+                    try:
+                        dt = datetime.strptime(ts_str, "%Y-%m-%d %H:%M:%S")
+                        ts_epoch = dt.timestamp()
+                        date_str = dt.strftime("%Y-%m-%d")
+                    except Exception:
+                        ts_epoch = time.time()
+                        date_str = datetime.now().strftime("%Y-%m-%d")
+                    db.execute(
+                        "INSERT INTO app_events (app, event, ts, ts_epoch, date) VALUES (?, ?, ?, ?, ?)",
+                        (ev.get("app", ""), ev.get("event", "open"), ts_str, ts_epoch, date_str)
+                    )
+                    migrated += 1
+                except Exception:
+                    pass
+            db.commit()
+            LOG_FILE.rename(DATA / "app-usage.jsonl.migrated")
+            print(f"Migrated {migrated} events from jsonl to SQLite")
+        except Exception as e:
+            print(f"Migration warning: {e}")
+    db.close()
+
+def cleanup_old_data():
+    cutoff = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+    db = get_db()
+    result = db.execute("DELETE FROM app_events WHERE date < ?", (cutoff,))
+    deleted = result.rowcount
+    db.commit()
+    db.close()
+    return deleted
+
+def insert_event(app_name, event_type):
+    now = datetime.now()
+    ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
+    ts_epoch = now.timestamp()
+    date_str = now.strftime("%Y-%m-%d")
+    db = get_db()
+    db.execute(
+        "INSERT INTO app_events (app, event, ts, ts_epoch, date) VALUES (?, ?, ?, ?, ?)",
+        (app_name, event_type, ts_str, ts_epoch, date_str)
+    )
+    db.commit()
+    count = db.execute("SELECT COUNT(*) FROM app_events").fetchone()[0]
+    db.close()
+    if count % 100 == 0:
+        cleanup_old_data()
+    return ts_str
+
+def get_recent_events(limit=20):
+    db = get_db()
+    rows = db.execute(
+        "SELECT app, event, ts FROM app_events ORDER BY id DESC LIMIT ?",
+        (limit,)
+    ).fetchall()
+    db.close()
+    return [{"app": r["app"], "event": r["event"], "time": r["ts"]} for r in reversed(rows)]
+
+def calc_app_usage(date_str=None):
+    if date_str is None:
+        date_str = datetime.now().strftime("%Y-%m-%d")
+    db = get_db()
+    rows = db.execute(
+        "SELECT app, event, ts_epoch FROM app_events WHERE date = ? ORDER BY ts_epoch ASC",
+        (date_str,)
+    ).fetchall()
+    db.close()
+    if not rows:
+        return {"date": date_str, "apps": {}, "total_minutes": 0, "events_count": 0}
+    usage = {}
+    current_app = None
+    current_start = None
+    now_epoch = time.time()
+    for row in rows:
+        app_name = row["app"]
+        event = row["event"]
+        ts = row["ts_epoch"]
+        if event == "open":
+            if current_app and current_start:
+                elapsed = ts - current_start
+                usage[current_app] = usage.get(current_app, 0) + elapsed
+            current_app = app_name
+            current_start = ts
+        elif event == "close":
+            if current_app == app_name and current_start:
+                elapsed = ts - current_start
+                usage[current_app] = usage.get(current_app, 0) + elapsed
+                current_app = None
+                current_start = None
+    if current_app and current_start:
+        today = datetime.now().strftime("%Y-%m-%d")
+        if date_str == today:
+            elapsed = now_epoch - current_start
+            usage[current_app] = usage.get(current_app, 0) + elapsed
+    apps = {}
+    total = 0
+    for app_name, seconds in sorted(usage.items(), key=lambda x: -x[1]):
+        minutes = round(seconds / 60, 1)
+        apps[app_name] = minutes
+        total += minutes
+    return {"date": date_str, "apps": apps, "total_minutes": round(total, 1), "events_count": len(rows)}
+
+def check_overtime(date_str=None):
+    usage = calc_app_usage(date_str)
+    alerts = []
+    for app_name, minutes in usage["apps"].items():
+        limit = OVERTIME_RULES.get(app_name)
+        if limit and minutes > limit:
+            alerts.append({"app": app_name, "used_minutes": minutes, "limit_minutes": limit, "over_by_minutes": round(minutes - limit, 1)})
+    return {"date": usage["date"], "alerts": alerts, "rules": OVERTIME_RULES, "all_clear": len(alerts) == 0}
 
 # --- Helpers ---
 
@@ -112,11 +270,9 @@ def read_state():
     return read_json(STATE_FILE, {"current_app": None, "updated_at": None})
 
 def update_heartbeat():
-    """Record phone poll as heartbeat."""
     write_json(HEARTBEAT_FILE, {"last_seen": now_str(), "last_seen_ts": now_ts()})
 
 def phone_alive():
-    """Check if phone has polled recently."""
     hb = read_json(HEARTBEAT_FILE)
     if not hb or "last_seen_ts" not in hb:
         return False, None, None
@@ -128,13 +284,7 @@ def phone_alive():
 @app.route("/health", methods=["GET"])
 def health():
     alive, last_seen, elapsed = phone_alive()
-    return jsonify({
-        "ok": True,
-        "time": now_str(),
-        "phone_alive": alive,
-        "phone_last_seen": last_seen,
-        "phone_silence_seconds": elapsed,
-    })
+    return jsonify({"ok": True, "time": now_str(), "phone_alive": alive, "phone_last_seen": last_seen, "phone_silence_seconds": elapsed})
 
 @app.route("/upload", methods=["POST"])
 def upload_screenshot():
@@ -171,17 +321,10 @@ def record_event():
             raise ValueError
     except Exception:
         return jsonify({"error": "invalid event"}), 400
-    ts = now_str()
+    ts = insert_event(app_name, event)
     state = read_state()
-    state.update({
-        "current_app": app_name if event == "open" else None,
-        "last_app": app_name,
-        "last_event": event,
-        "updated_at": ts,
-    })
+    state.update({"current_app": app_name if event == "open" else None, "last_app": app_name, "last_event": event, "updated_at": ts})
     write_json(STATE_FILE, state)
-    with open(LOG_FILE, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"app": app_name, "event": event, "time": ts}, ensure_ascii=False) + "\n")
     return jsonify({"ok": True, "time": ts})
 
 @app.route("/screen-time", methods=["POST"])
@@ -208,7 +351,6 @@ def get_command():
     if not COMMAND_FILE.exists():
         return jsonify({"command": "none"})
     data = read_json(COMMAND_FILE, {"command": "none"})
-    # Don't delete yet — wait for ACK. Mark as delivered.
     if data.get("command") != "none" and not data.get("delivered"):
         data["delivered"] = True
         data["delivered_at"] = now_str()
@@ -217,7 +359,6 @@ def get_command():
 
 @app.route("/ack", methods=["POST"])
 def ack_command():
-    """Phone confirms it executed a command."""
     if not check_auth():
         return jsonify({"error": "unauthorized"}), 401
     update_heartbeat()
@@ -227,21 +368,19 @@ def ack_command():
         status = str(d.get("status", "done")).strip().lower()
     except Exception:
         return jsonify({"error": "invalid ack"}), 400
-
-    # Save ACK
-    ack = {
-        "command_id": cmd_id,
-        "status": status,
-        "acked_at": now_str(),
-    }
+    ack = {"command_id": cmd_id, "status": status, "acked_at": now_str()}
     write_json(ACK_FILE, ack)
-
-    # Clear command if ID matches
     cmd = read_json(COMMAND_FILE)
     if cmd.get("id") == cmd_id:
         COMMAND_FILE.unlink(missing_ok=True)
-
     return jsonify({"ok": True, **ack})
+
+@app.route("/cleanup", methods=["POST"])
+def manual_cleanup():
+    if not check_auth():
+        return jsonify({"error": "unauthorized"}), 401
+    deleted = cleanup_old_data()
+    return jsonify({"ok": True, "deleted": deleted, "retention_days": RETENTION_DAYS})
 
 # --- MCP protocol ---
 
@@ -250,6 +389,8 @@ TOOLS = [
     {"name": "request_screenshot", "description": "Ask the phone to take a screenshot and upload it", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_phone_status", "description": "Current app, last event, latest screenshot time", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "get_app_history", "description": "Recent app open/close events", "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Max events to return (default 20)"}}}},
+    {"name": "get_app_usage", "description": "Per-app screen time summary for today or a given date. Returns each app total minutes sorted by usage.", "inputSchema": {"type": "object", "properties": {"date": {"type": "string", "description": "Date in YYYY-MM-DD format (default: today)"}}}},
+    {"name": "get_overtime_alerts", "description": "Check which apps exceeded their configured time limits. Returns alerts with app name, used time, limit, and overage.", "inputSchema": {"type": "object", "properties": {"date": {"type": "string", "description": "Date in YYYY-MM-DD format (default: today)"}}}},
     {"name": "get_screen_time", "description": "Today's screen time report from Jomo", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "lock_apps", "description": "Lock the phone by starting a Jomo session", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "unlock_apps", "description": "Unlock the phone by stopping the Jomo session", "inputSchema": {"type": "object", "properties": {}}},
@@ -258,15 +399,8 @@ TOOLS = [
 ]
 
 def set_command(cmd):
-    """Queue a command with a unique ID for dedup."""
     cmd_id = uuid.uuid4().hex[:12]
-    data = {
-        "command": cmd,
-        "id": cmd_id,
-        "created_at": now_str(),
-        "created_ts": now_ts(),
-        "delivered": False,
-    }
+    data = {"command": cmd, "id": cmd_id, "created_at": now_str(), "created_ts": now_ts(), "delivered": False}
     write_json(COMMAND_FILE, data)
     return data
 
@@ -280,46 +414,40 @@ def send_bark(title, body):
         return {"ok": False, "error": str(e)}
 
 def build_health():
-    """Build full system health report."""
     alive, last_seen, elapsed = phone_alive()
     state = read_state()
     cmd = read_json(COMMAND_FILE) if COMMAND_FILE.exists() else None
     ack = read_json(ACK_FILE) if ACK_FILE.exists() else None
     st = read_json(SCREEN_TIME_FILE) if SCREEN_TIME_FILE.exists() else None
-
-    health = {
-        "server": {"ok": True, "time": now_str()},
-        "phone": {
-            "alive": alive,
-            "last_seen": last_seen,
-            "silence_seconds": elapsed,
-            "timeout_threshold": HEARTBEAT_TIMEOUT,
-        },
-        "screenshot": {
-            "exists": LATEST_IMG.exists(),
-            "taken_at": state.get("screenshot_at"),
-        },
+    db_stats = {}
+    try:
+        db = get_db()
+        total = db.execute("SELECT COUNT(*) FROM app_events").fetchone()[0]
+        today = datetime.now().strftime("%Y-%m-%d")
+        today_count = db.execute("SELECT COUNT(*) FROM app_events WHERE date = ?", (today,)).fetchone()[0]
+        oldest = db.execute("SELECT MIN(date) FROM app_events").fetchone()[0]
+        db.close()
+        db_stats = {"total_events": total, "today_events": today_count, "oldest_date": oldest}
+    except Exception:
+        db_stats = {"error": "db unavailable"}
+    h = {
+        "server": {"ok": True, "time": now_str(), "version": "3.0.0"},
+        "phone": {"alive": alive, "last_seen": last_seen, "silence_seconds": elapsed, "timeout_threshold": HEARTBEAT_TIMEOUT},
+        "screenshot": {"exists": LATEST_IMG.exists(), "taken_at": state.get("screenshot_at")},
         "current_app": state.get("current_app"),
         "pending_command": None,
         "last_ack": None,
         "screen_time_updated_at": st.get("updated_at") if st else None,
+        "usage_db": db_stats,
+        "retention_days": RETENTION_DAYS,
+        "overtime_rules": OVERTIME_RULES,
     }
-
     if cmd and cmd.get("command") != "none":
         age = round(now_ts() - cmd.get("created_ts", now_ts()))
-        health["pending_command"] = {
-            "command": cmd["command"],
-            "id": cmd.get("id"),
-            "created_at": cmd.get("created_at"),
-            "delivered": cmd.get("delivered", False),
-            "age_seconds": age,
-            "stuck": age > HEARTBEAT_TIMEOUT and not cmd.get("delivered"),
-        }
-
+        h["pending_command"] = {"command": cmd["command"], "id": cmd.get("id"), "created_at": cmd.get("created_at"), "delivered": cmd.get("delivered", False), "age_seconds": age, "stuck": age > HEARTBEAT_TIMEOUT and not cmd.get("delivered")}
     if ack:
-        health["last_ack"] = ack
-
-    return health
+        h["last_ack"] = ack
+    return h
 
 def ok_text(rid, text):
     return {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": text}]}}
@@ -336,20 +464,12 @@ def process(d):
     m = d.get("method", "")
     rid = d.get("id")
     p = d.get("params", {})
-
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "phone-watchdog-mcp", "version": "2.0.0"},
-        }}
-
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.0.0"}}}
     if m == "notifications/initialized":
         return None
-
     if m == "tools/list":
         return {"jsonrpc": "2.0", "id": rid, "result": {"tools": TOOLS}}
-
     if m == "tools/call":
         n = p.get("name", "")
         args = p.get("arguments", {})
@@ -358,61 +478,40 @@ def process(d):
                 if not LATEST_IMG.exists():
                     return err_text(rid, "No screenshot uploaded yet")
                 return ok_image(rid, LATEST_IMG)
-
             if n == "request_screenshot":
                 r = set_command("screenshot")
-                return ok_text(rid, json.dumps({
-                    "requested": True,
-                    "command_id": r["id"],
-                    "created_at": r["created_at"],
-                    "note": "Wait for phone to poll and upload. Check with watchdog_health."
-                }, ensure_ascii=False))
-
+                return ok_text(rid, json.dumps({"requested": True, "command_id": r["id"], "created_at": r["created_at"], "note": "Wait for phone to poll and upload. Check with watchdog_health."}, ensure_ascii=False))
             if n == "get_phone_status":
                 state = read_state()
                 alive, last_seen, elapsed = phone_alive()
                 state["phone_alive"] = alive
                 state["phone_last_seen"] = last_seen
                 return ok_text(rid, json.dumps(state, ensure_ascii=False))
-
             if n == "get_app_history":
                 limit = min(max(int(args.get("limit", 20)), 1), 100)
-                if not LOG_FILE.exists():
-                    return ok_text(rid, "[]")
-                lines = LOG_FILE.read_text(encoding="utf-8").splitlines()[-limit:]
-                events = []
-                for line in lines:
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        pass
+                events = get_recent_events(limit)
                 return ok_text(rid, json.dumps(events, ensure_ascii=False))
-
+            if n == "get_app_usage":
+                date = args.get("date")
+                result = calc_app_usage(date)
+                return ok_text(rid, json.dumps(result, ensure_ascii=False))
+            if n == "get_overtime_alerts":
+                date = args.get("date")
+                result = check_overtime(date)
+                return ok_text(rid, json.dumps(result, ensure_ascii=False))
             if n == "get_screen_time":
                 data = read_json(SCREEN_TIME_FILE)
                 if not data:
                     return ok_text(rid, '{"available": false}')
                 return ok_text(rid, json.dumps({"available": True, **data}, ensure_ascii=False))
-
             if n == "lock_apps":
                 r = set_command("lock")
                 if BARK_URL:
                     send_bark("Phone Locked", "Apps are now locked")
-                return ok_text(rid, json.dumps({
-                    "sent": True,
-                    "command_id": r["id"],
-                    "created_at": r["created_at"],
-                    "note": "Check watchdog_health for ACK status."
-                }, ensure_ascii=False))
-
+                return ok_text(rid, json.dumps({"sent": True, "command_id": r["id"], "created_at": r["created_at"], "note": "Check watchdog_health for ACK status."}, ensure_ascii=False))
             if n == "unlock_apps":
                 r = set_command("unlock")
-                return ok_text(rid, json.dumps({
-                    "sent": True,
-                    "command_id": r["id"],
-                    "created_at": r["created_at"],
-                }, ensure_ascii=False))
-
+                return ok_text(rid, json.dumps({"sent": True, "command_id": r["id"], "created_at": r["created_at"]}, ensure_ascii=False))
             if n == "send_notification":
                 title = str(args.get("title", "Watchdog"))
                 body = str(args.get("body", ""))
@@ -420,14 +519,11 @@ def process(d):
                     return err_text(rid, "body is required")
                 r = send_bark(title, body)
                 return ok_text(rid, json.dumps(r, ensure_ascii=False))
-
             if n == "watchdog_health":
                 return ok_text(rid, json.dumps(build_health(), ensure_ascii=False))
-
             return err_text(rid, f"Unknown tool: {n}")
         except Exception as e:
             return err_text(rid, str(e))
-
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method: {m}"}}
 
 @app.route("/mcp", methods=["POST"])
@@ -445,10 +541,14 @@ def mcp():
 # --- Entry ---
 
 if __name__ == "__main__":
-    print(f"Phone Watchdog MCP v2 starting on {HOST}:{PORT}")
+    init_db()
+    print(f"Phone Watchdog MCP v3 starting on {HOST}:{PORT}")
     print(f"  Data dir: {DATA}")
+    print(f"  Database: {DB_FILE}")
     print(f"  Bark: {'configured' if BARK_URL else 'not configured'}")
     print(f"  Heartbeat timeout: {HEARTBEAT_TIMEOUT}s")
+    print(f"  Retention: {RETENTION_DAYS} days")
+    print(f"  Overtime rules: {OVERTIME_RULES or 'none (set OVERTIME_RULES in .env)'}")
     print(f"  MCP endpoint: http://{HOST}:{PORT}/mcp")
     print()
     app.run(host=HOST, port=PORT)
