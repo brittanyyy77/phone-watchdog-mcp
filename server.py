@@ -1,39 +1,32 @@
 #!/usr/bin/env python3
-"""Phone Watchdog MCP Server v3
+"""Phone Watchdog MCP Server v3.1
+
+v3.1 changes:
+  - Wallpaper endpoint: GET /wallpaper?text=xxx returns a black 1170x2532 JPEG
+    with white centered text, ready for iOS Shortcuts to set as lock screen
 
 v3 changes:
-  - App usage tracking: calculates per-app daily screen time from event logs
-  - Overtime alerts: configurable per-app time limits, returns which apps exceeded
-  - Auto-cleanup: logs older than RETENTION_DAYS are pruned on every write
-  - SQLite storage: replaces jsonl for reliable querying and cleanup
+  - App usage tracking with SQLite
+  - Overtime alerts
+  - Auto-cleanup
 
 v2 changes:
-  - Command ACK: phone confirms execution, AI can verify
-  - Command dedup: each command has a unique ID, phone won't execute twice
-  - Phone heartbeat: every poll is a heartbeat, server tracks last seen time
-  - Watchdog health: single endpoint shows full system status
-  - Bark notifications on lock
+  - Command ACK, dedup, heartbeat, watchdog health, Bark
 
 Endpoints for phone (iOS Shortcuts):
     POST /upload       - Upload screenshot (JPEG body)
     POST /event        - Report app open/close event
     POST /screen-time  - Upload screen time data
-    GET  /command      - Poll for pending command (returns command + ID)
+    GET  /command      - Poll for pending command
     POST /ack          - Confirm command execution
     GET  /health       - Health check
+    GET  /wallpaper    - Generate wallpaper image with text
 
 MCP tools for AI:
-    get_screenshot       - Read latest uploaded screenshot
-    request_screenshot   - Queue a screenshot command
-    get_phone_status     - Current app, last event, screenshot time
-    get_app_history      - Recent app open/close log
-    get_app_usage        - Per-app screen time summary for today or a given date
-    get_overtime_alerts  - Which apps exceeded their configured time limits
-    get_screen_time      - Today's screen time report from Jomo
-    lock_apps            - Send lock command (Jomo Start Session)
-    unlock_apps          - Send unlock command (Jomo Stop Session)
-    send_notification    - Push a message via Bark
-    watchdog_health      - Full system health
+    get_screenshot, request_screenshot, get_phone_status,
+    get_app_history, get_app_usage, get_overtime_alerts,
+    get_screen_time, lock_apps, unlock_apps,
+    send_notification, watchdog_health
 
 Usage:
     cp .env.example .env
@@ -53,8 +46,8 @@ from io import BytesIO
 from pathlib import Path
 
 import requests as req
-from flask import Flask, request, jsonify
-from PIL import Image as PILImage
+from flask import Flask, request, jsonify, send_file
+from PIL import Image as PILImage, ImageDraw, ImageFont
 
 # --- Config ---
 
@@ -98,6 +91,7 @@ SCREEN_TIME_FILE = DATA / "screen-time.json"
 HEARTBEAT_FILE = DATA / "heartbeat.json"
 DB_FILE = DATA / "usage.db"
 LOG_FILE = DATA / "app-usage.jsonl"
+WALLPAPER_FILE = DATA / "wallpaper.jpg"
 
 app = Flask(__name__)
 
@@ -279,12 +273,87 @@ def phone_alive():
     elapsed = now_ts() - hb["last_seen_ts"]
     return elapsed < HEARTBEAT_TIMEOUT, hb["last_seen"], round(elapsed)
 
+# --- Wallpaper generation ---
+
+def generate_wallpaper(text, width=1170, height=2532):
+    """Generate a black wallpaper with white centered text.
+    1170x2532 is iPhone 15/14 Pro resolution.
+    """
+    img = PILImage.new("RGB", (width, height), (0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    # Try to use a nice font, fall back to default
+    font_size = 72
+    font = None
+    # Try common CJK font paths on Linux
+    font_paths = [
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for fp in font_paths:
+        if os.path.exists(fp):
+            try:
+                font = ImageFont.truetype(fp, font_size)
+                break
+            except Exception:
+                pass
+    if font is None:
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", font_size)
+        except Exception:
+            font = ImageFont.load_default()
+    # Word wrap for long text
+    max_width = width - 120  # 60px padding each side
+    lines = []
+    for paragraph in text.split("\n"):
+        current_line = ""
+        for char in paragraph:
+            test_line = current_line + char
+            bbox = draw.textbbox((0, 0), test_line, font=font)
+            if bbox[2] - bbox[0] > max_width and current_line:
+                lines.append(current_line)
+                current_line = char
+            else:
+                current_line = test_line
+        if current_line:
+            lines.append(current_line)
+    # Calculate total text height
+    line_height = font_size + 20
+    total_height = len(lines) * line_height
+    y_start = (height - total_height) // 2
+    # Draw each line centered
+    for i, line in enumerate(lines):
+        bbox = draw.textbbox((0, 0), line, font=font)
+        text_width = bbox[2] - bbox[0]
+        x = (width - text_width) // 2
+        y = y_start + i * line_height
+        draw.text((x, y), line, fill=(255, 255, 255), font=font)
+    # Save
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=95)
+    buf.seek(0)
+    return buf
+
 # --- Phone endpoints ---
 
 @app.route("/health", methods=["GET"])
 def health():
     alive, last_seen, elapsed = phone_alive()
     return jsonify({"ok": True, "time": now_str(), "phone_alive": alive, "phone_last_seen": last_seen, "phone_silence_seconds": elapsed})
+
+@app.route("/wallpaper", methods=["GET"])
+def wallpaper():
+    """Generate and return a wallpaper image.
+    GET /wallpaper?text=你在看什么呢&token=xxx
+    Returns JPEG image directly.
+    """
+    token = request.args.get("token", "")
+    if not hmac.compare_digest(token, TOKEN):
+        return jsonify({"error": "unauthorized"}), 401
+    text = request.args.get("text", "想我了没")
+    buf = generate_wallpaper(text)
+    return send_file(buf, mimetype="image/jpeg", download_name="wallpaper.jpg")
 
 @app.route("/upload", methods=["POST"])
 def upload_screenshot():
@@ -431,7 +500,7 @@ def build_health():
     except Exception:
         db_stats = {"error": "db unavailable"}
     h = {
-        "server": {"ok": True, "time": now_str(), "version": "3.0.0"},
+        "server": {"ok": True, "time": now_str(), "version": "3.1.0"},
         "phone": {"alive": alive, "last_seen": last_seen, "silence_seconds": elapsed, "timeout_threshold": HEARTBEAT_TIMEOUT},
         "screenshot": {"exists": LATEST_IMG.exists(), "taken_at": state.get("screenshot_at")},
         "current_app": state.get("current_app"),
@@ -465,7 +534,7 @@ def process(d):
     rid = d.get("id")
     p = d.get("params", {})
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.0.0"}}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.1.0"}}}
     if m == "notifications/initialized":
         return None
     if m == "tools/list":
@@ -542,13 +611,14 @@ def mcp():
 
 if __name__ == "__main__":
     init_db()
-    print(f"Phone Watchdog MCP v3 starting on {HOST}:{PORT}")
+    print(f"Phone Watchdog MCP v3.1 starting on {HOST}:{PORT}")
     print(f"  Data dir: {DATA}")
     print(f"  Database: {DB_FILE}")
     print(f"  Bark: {'configured' if BARK_URL else 'not configured'}")
     print(f"  Heartbeat timeout: {HEARTBEAT_TIMEOUT}s")
     print(f"  Retention: {RETENTION_DAYS} days")
     print(f"  Overtime rules: {OVERTIME_RULES or 'none (set OVERTIME_RULES in .env)'}")
+    print(f"  Wallpaper: http://{HOST}:{PORT}/wallpaper?text=hello&token=xxx")
     print(f"  MCP endpoint: http://{HOST}:{PORT}/mcp")
     print()
     app.run(host=HOST, port=PORT)
