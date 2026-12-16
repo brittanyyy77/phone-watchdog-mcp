@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Phone Watchdog MCP Server v3.2
+"""Phone Watchdog MCP Server v3.3
 
+v3.3: GPS location tracking
 v3.2: Quiz system - lock phone, answer questions to unlock
 v3.1: Wallpaper endpoint
 v3: App usage tracking with SQLite, overtime alerts, auto-cleanup
@@ -72,6 +73,7 @@ HEARTBEAT_FILE = DATA / "heartbeat.json"
 DB_FILE = DATA / "usage.db"
 LOG_FILE = DATA / "app-usage.jsonl"
 QUIZ_FILE = DATA / "quiz.json"
+LOCATION_FILE = DATA / "location.json"
 
 TEMPLATE_DIR = Path(os.path.dirname(__file__)) / "templates"
 
@@ -425,6 +427,29 @@ def upload_screen_time():
     write_json(SCREEN_TIME_FILE, record)
     return jsonify({"ok": True, "time": record["updated_at"]})
 
+@app.route("/location", methods=["POST"])
+def receive_location():
+    """Receive GPS coordinates from iOS Shortcut."""
+    if not check_auth():
+        return jsonify({"error": "unauthorized"}), 401
+    update_heartbeat()
+    data = request.get_json(force=True, silent=True) or {}
+    lat = data.get("latitude")
+    lon = data.get("longitude")
+    if lat is None or lon is None:
+        return jsonify({"error": "missing latitude or longitude"}), 400
+    location = {
+        "latitude": float(lat),
+        "longitude": float(lon),
+        "accuracy": data.get("accuracy"),
+        "altitude": data.get("altitude"),
+        "timestamp": now_str(),
+        "ts_epoch": now_ts(),
+    }
+    write_json(LOCATION_FILE, location)
+    print(f"[LOCATION] {location['timestamp']} lat={lat}, lon={lon}")
+    return jsonify({"ok": True, "location": location})
+
 @app.route("/command", methods=["GET"])
 def get_command():
     if not check_auth():
@@ -513,7 +538,6 @@ def api_quiz_submit():
     if "error" in result:
         return jsonify(result), 400
     if result["passed"]:
-        # Unlock phone
         cmd_id = uuid.uuid4().hex[:12]
         unlock_data = {"command": "unlock", "id": cmd_id, "created_at": now_str(), "created_ts": now_ts(), "delivered": False}
         write_json(COMMAND_FILE, unlock_data)
@@ -538,6 +562,7 @@ TOOLS = [
     {"name": "unlock_apps", "description": "Unlock the phone by stopping the Jomo session", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "send_notification", "description": "Push a notification to the phone via Bark", "inputSchema": {"type": "object", "properties": {"title": {"type": "string"}, "body": {"type": "string"}}, "required": ["body"]}},
     {"name": "watchdog_health", "description": "Full system health: phone heartbeat, pending commands, ACK status, data freshness", "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "get_location", "description": "Latest GPS location reported by the phone", "inputSchema": {"type": "object", "properties": {}}},
 ]
 
 def set_command(cmd):
@@ -561,6 +586,7 @@ def build_health():
     cmd = read_json(COMMAND_FILE) if COMMAND_FILE.exists() else None
     ack = read_json(ACK_FILE) if ACK_FILE.exists() else None
     st = read_json(SCREEN_TIME_FILE) if SCREEN_TIME_FILE.exists() else None
+    loc = read_json(LOCATION_FILE) if LOCATION_FILE.exists() else None
     db_stats = {}
     try:
         db = get_db()
@@ -573,13 +599,14 @@ def build_health():
     except Exception:
         db_stats = {"error": "db unavailable"}
     h = {
-        "server": {"ok": True, "time": now_str(), "version": "3.2.0"},
+        "server": {"ok": True, "time": now_str(), "version": "3.3.0"},
         "phone": {"alive": alive, "last_seen": last_seen, "silence_seconds": elapsed, "timeout_threshold": HEARTBEAT_TIMEOUT},
         "screenshot": {"exists": LATEST_IMG.exists(), "taken_at": state.get("screenshot_at")},
         "current_app": state.get("current_app"),
         "pending_command": None,
         "last_ack": None,
         "screen_time_updated_at": st.get("updated_at") if st else None,
+        "location": loc,
         "usage_db": db_stats,
         "retention_days": RETENTION_DAYS,
         "overtime_rules": OVERTIME_RULES,
@@ -607,7 +634,7 @@ def process(d):
     rid = d.get("id")
     p = d.get("params", {})
     if m == "initialize":
-        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.2.0"}}}
+        return {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "phone-watchdog-mcp", "version": "3.3.0"}}}
     if m == "notifications/initialized":
         return None
     if m == "tools/list":
@@ -663,6 +690,13 @@ def process(d):
                 return ok_text(rid, json.dumps(r, ensure_ascii=False))
             if n == "watchdog_health":
                 return ok_text(rid, json.dumps(build_health(), ensure_ascii=False))
+            if n == "get_location":
+                loc = read_json(LOCATION_FILE)
+                if not loc:
+                    return err_text(rid, "No location data yet")
+                age = round(now_ts() - loc.get("ts_epoch", 0))
+                loc["age_seconds"] = age
+                return ok_text(rid, json.dumps(loc, ensure_ascii=False))
             return err_text(rid, f"Unknown tool: {n}")
         except Exception as e:
             return err_text(rid, str(e))
@@ -684,7 +718,7 @@ def mcp():
 
 if __name__ == "__main__":
     init_db()
-    print(f"Phone Watchdog MCP v3.2 starting on {HOST}:{PORT}")
+    print(f"Phone Watchdog MCP v3.3 starting on {HOST}:{PORT}")
     print(f"  Data dir: {DATA}")
     print(f"  Database: {DB_FILE}")
     print(f"  Bark: {'configured' if BARK_URL else 'not configured'}")
